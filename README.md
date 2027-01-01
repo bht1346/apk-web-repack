@@ -33,3 +33,8 @@ APK 本质是 ZIP。本工具在浏览器内存中：
 - Android 安装校验不会因为证书超过有效期而拒绝安装；「1 天有效期」是随机身份标识与过期时间标记，不是强制失效机制
 - 带签名校验（签名比对 / 完整性校验 / 加固壳）的应用重签名后会失效
 - 不支持 ZIP64 与 AXML 样式池；不处理 `AndroidManifest.xml` 为明文 XML 的特殊包
+
+## 在线体验
+
+- GitHub Pages：https://bht1346.github.io/apk-web-repack/
+- Cloudflare Pages：https://apk-web-repack.pages.dev/

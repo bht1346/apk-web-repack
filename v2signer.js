@@ -118,7 +118,10 @@
     return out;
   }
 
-  async function repackAndSign(apkBytes, { newPackageName = '', days = 1, onProgress = () => {} } = {}) {
+  async function repackAndSign(apkBytes, {
+    newPackageName = '', manifestFields = null, overrides = null,
+    days = 1, onProgress = () => {}
+  } = {}) {
     onProgress('解析 APK 结构…');
     const zip = Z.parse(apkBytes);
     const entries = zip.entries.filter(e => !OLD_SIG_RE.test(e.name));
@@ -129,19 +132,37 @@
     onProgress('解析二进制清单…');
     let manifestBytes = await Z.entryData(manifestEntry);
     let info = A.parse(manifestBytes).info;
+    const fields = Object.assign({}, manifestFields || {});
+    if (newPackageName) fields.packageName = newPackageName;
     let change = null;
-    if (newPackageName && newPackageName !== info.packageName) {
-      onProgress('修改包名并重建字符串池…');
-      const res = A.replacePackageName(manifestBytes, newPackageName);
-      manifestBytes = res.bytes;
+    if (Object.keys(fields).length || (overrides && overrides.has('AndroidManifest.xml'))) {
+      onProgress('回写清单与修改项…');
+      if (overrides && overrides.has('AndroidManifest.xml')) {
+        manifestBytes = overrides.get('AndroidManifest.xml');
+      } else {
+        manifestBytes = A.replaceManifestFields(manifestBytes, fields).bytes;
+      }
       const deflated = await Z.deflateRaw(manifestBytes);
       manifestEntry.method = deflated ? 8 : 0;
       manifestEntry.compressed = deflated || manifestBytes;
       manifestEntry.uncompSize = manifestBytes.length;
       manifestEntry.compSize = manifestEntry.compressed.length;
       manifestEntry.crc = Z.crc32(manifestBytes);
-      change = { from: res.oldPackage, to: res.newPackage };
-      info = res.info;
+      if (fields.packageName) change = { from: info.packageName, to: fields.packageName };
+      info = A.parse(manifestBytes).info;
+    }
+    // 写入其他被编辑的条目
+    if (overrides) {
+      for (const e of entries) {
+        if (e === manifestEntry || !overrides.has(e.name)) continue;
+        const raw = overrides.get(e.name);
+        const deflated = await Z.deflateRaw(raw);
+        e.method = deflated ? 8 : 0;
+        e.compressed = deflated || raw;
+        e.uncompSize = raw.length;
+        e.compSize = e.compressed.length;
+        e.crc = Z.crc32(raw);
+      }
     }
 
     onProgress('生成随机 1 日签名证书…');

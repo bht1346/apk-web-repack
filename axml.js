@@ -130,7 +130,7 @@
           else if (dataType === TYPE_STRING && data < pool.stringCount) value = pool.strings[data];
           else if (dataType === TYPE_INT_DEC || dataType === TYPE_INT_HEX) value = data;
           attrs[an] = value;
-          indices[an] = { rawIdx, data, dataType };
+          indices[an] = { rawIdx, data, dataType, offset: a, elemName };
         }
         if (elemName === 'manifest') {
           info.packageName = attrs.package;
@@ -148,25 +148,108 @@
     return { xmlSize, pool, info };
   }
 
-  function replacePackageName(bytes, newPkg) {
+  function replaceManifestFields(bytes, fields = {}) {
     const parsed = parse(bytes);
-    const oldPkg = parsed.info.packageName;
-    const idx = parsed.info.packageIndex;
-    if (!oldPkg || idx < 0) throw new Error('未能定位 manifest 的 package 属性');
-    if (typeof newPkg !== 'string' || !/^[A-Za-z_][A-Za-z0-9_.]*$/.test(newPkg) || newPkg.length > 200) {
-      throw new Error('新包名格式不合法（仅允许字母、数字、下划线与点，且不能以数字开头）');
+    const pool = parsed.pool;
+    const replacements = new Map(); // 字符串池索引 -> 新字符串
+    const intWrites = [];           // { offset, value }
+    const info = { ...parsed.info };
+    const attrMap = {};
+
+    // 重新扫描以拿到全部属性的偏移
+    let p = pool.spOffset + pool.chunkSize;
+    while (p + 8 <= Math.min(parsed.xmlSize, bytes.length)) {
+      const type = u16(bytes, p), size = u32(bytes, p + 4);
+      if (size < 8) break;
+      if (type === RES_XML_START_ELEMENT_TYPE) {
+        const elemName = pool.strings[u32(bytes, p + 20)] || '';
+        const attrStart = u16(bytes, p + 24);
+        const attrSize = u16(bytes, p + 26) || 20;
+        const attrCount = u16(bytes, p + 28);
+        for (let i = 0; i < attrCount; i++) {
+          const a = p + 16 + attrStart + i * attrSize;
+          if (a + 20 > p + size) break;
+          const an = pool.strings[u32(bytes, a + 4)] || '';
+          attrMap[elemName + '.' + an] = { rawIdx: u32(bytes, a + 8), dataType: bytes[a + 15], data: u32(bytes, a + 16), offset: a };
+        }
+      }
+      p += size;
     }
-    const newPool = rebuildStringPool(parsed.pool, idx, newPkg);
-    const head = bytes.slice(0, 8);
-    w32(head, 4, parsed.xmlSize + newPool.length - parsed.pool.chunkSize);
-    const tail = bytes.slice(parsed.pool.spOffset + parsed.pool.chunkSize, parsed.xmlSize);
-    return {
-      bytes: concat([head, newPool, tail]),
-      oldPackage: oldPkg,
-      newPackage: newPkg,
-      info: { ...parsed.info, packageName: newPkg }
+
+    const mapping = {
+      packageName: 'manifest.package',
+      versionName: 'manifest.versionName',
+      versionCode: 'manifest.versionCode',
+      minSdk: 'uses-sdk.minSdkVersion',
+      targetSdk: 'uses-sdk.targetSdkVersion'
     };
+    for (const key of Object.keys(mapping)) {
+      if (fields[key] === undefined || fields[key] === null || fields[key] === '') continue;
+      const attr = attrMap[mapping[key]];
+      if (!attr) continue;
+      let val = fields[key];
+      if (key === 'packageName') {
+        val = String(val).trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(val) || val.length > 200) throw new Error('包名格式不合法');
+      }
+      if (key === 'versionCode' || key === 'minSdk' || key === 'targetSdk') {
+        val = Number(val);
+        if (!Number.isInteger(val) || val < 0 || val > 0x7fffffff) throw new Error(key + ' 必须是非负整数');
+      }
+      const sIdx = attr.rawIdx !== NO_ENTRY ? attr.rawIdx : (attr.dataType === TYPE_STRING ? attr.data : -1);
+      if (sIdx >= 0 && sIdx < pool.stringCount && (key === 'packageName' || key === 'versionName' || attr.dataType === TYPE_STRING)) {
+        replacements.set(sIdx, String(val));
+      } else if (attr.dataType === TYPE_INT_DEC || attr.dataType === TYPE_INT_HEX) {
+        intWrites.push({ offset: attr.offset, value: val });
+      } else {
+        throw new Error('无法修改字段 ' + key + '（属性类型不支持）');
+      }
+      info[key === 'packageName' ? 'packageName' : key === 'versionCode' ? 'versionCode' : key === 'versionName' ? 'versionName' : key] = val;
+    }
+
+    let out = bytes.slice(0, parsed.xmlSize);
+    // 先写 int 属性（不改变长度）
+    for (const w of intWrites) w32(out, w.offset, w.value);
+    // 再重建字符串池（可能改变长度，但 int 属性偏移在 pool 之后，且替换池时按原 pool.chunkSize 切尾）
+    if (replacements.size > 0) {
+      const count = pool.stringCount;
+      const headerSize = 28;
+      const stringsStart = headerSize + count * 4;
+      const newOffsets = new Uint32Array(count);
+      const dataParts = [];
+      let cur = 0;
+      for (let i = 0; i < count; i++) {
+        newOffsets[i] = cur;
+        const piece = replacements.has(i) ? encodeString(replacements.get(i), pool.utf8) : pool.raw[i];
+        if (!piece) throw new Error('字符串池条目 #' + i + ' 损坏');
+        dataParts.push(piece);
+        cur += piece.length;
+      }
+      const data = concat(dataParts);
+      const pad = (4 - (stringsStart + data.length) % 4) % 4;
+      const total = stringsStart + data.length + pad;
+      const newPool = new Uint8Array(total);
+      w16(newPool, 0, RES_STRING_POOL_TYPE);
+      w16(newPool, 2, headerSize);
+      w32(newPool, 4, total);
+      w32(newPool, 8, count);
+      w32(newPool, 12, 0);
+      w32(newPool, 16, pool.utf8 ? UTF8_FLAG : 0);
+      w32(newPool, 20, stringsStart);
+      w32(newPool, 24, 0);
+      for (let i = 0; i < count; i++) w32(newPool, headerSize + i * 4, newOffsets[i]);
+      newPool.set(data, stringsStart);
+      const head = out.slice(0, 8);
+      w32(head, 4, parsed.xmlSize + newPool.length - pool.chunkSize);
+      out = concat([head, newPool, out.slice(pool.spOffset + pool.chunkSize)]);
+    }
+    return { bytes: out, info };
   }
 
-  global.ApkAxml = { parse, replacePackageName };
+  function replacePackageName(bytes, newPkg) {
+    const r = replaceManifestFields(bytes, { packageName: newPkg });
+    return { bytes: r.bytes, oldPackage: parse(bytes).info.packageName, newPackage: newPkg, info: r.info };
+  }
+
+  global.ApkAxml = { parse, replacePackageName, replaceManifestFields };
 })(typeof window !== 'undefined' ? window : globalThis);

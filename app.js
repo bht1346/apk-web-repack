@@ -1,10 +1,11 @@
-/* app.js — 纯本地 APK 工作台：容器解包、清单编辑、任意文本编辑、本地 v2 一日签名 */
+/* app.js — 纯本地 APK 工作台：层级文件树、内容校验预览、清单/文本编辑、本地 v2 一日签名 */
 (function () {
   'use strict';
   const Z = globalThis.ApkZip, A = globalThis.ApkAxml, S = globalThis.ApkV2Signer;
   const $ = id => document.getElementById(id);
   const OLD_SIG = /(^|\/)META-INF\/(.*\.(SF|RSA|DSA|EC)|MANIFEST\.MF)$/i;
-  const TEXT_RE = /\.(xml|txt|json|smali|properties|ini|cfg|html|htm|css|js|md|yml|yaml|toml|csv|sh)$/i;
+  const TEXT_EXT = /\.(xml|txt|json|smali|properties|ini|cfg|html|htm|css|js|md|yml|yaml|toml|csv|sh|bat|gradle|pro|aidl|idl|conf|log|gitignore|version|manifest)$/i;
+  const IMG_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
   const state = {
     containerZip: null,
@@ -12,14 +13,27 @@
     targetEntry: null,
     targetBytes: null,
     targetZip: null,
+    tree: null,
+    expanded: new Set(),
     manifestInfo: null,
     selected: null,
     overrides: new Map(),
     outputBlob: null,
-    outputName: ''
+    outputName: '',
+    previewUrl: null,
+    zoomActual: false
+  };
+
+  const ICONS = {
+    folder: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.3l1.5 1.6H13A1.5 1.5 0 0 1 14.5 5v7.5A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5v-9z"/></svg>',
+    image: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><circle cx="5.3" cy="6" r="1.2"/><path d="M2.5 12l3.6-3.6 2.4 2.4 2.2-2.2 3 3.4"/></svg>',
+    text: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 2h5.5L13 5.5V14H4z"/><path d="M9.5 2v3.5H13M6 8.5h5M6 11h4"/></svg>',
+    axml: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 2h5.5L13 5.5V14H4z"/><path d="M9.5 2v3.5H13M6 9l2 2-2 2M9 13h2"/></svg>',
+    binary: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="12" height="12" rx="1.5"/><path d="M5 6h6M5 9h6M5 12h3"/></svg>'
   };
 
   function fmtSize(n) {
+    if (n == null) return '—';
     if (n < 1024) return n + ' B';
     if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
     return (n / 1048576).toFixed(2) + ' MB';
@@ -28,7 +42,7 @@
     return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
   function log(msg) {
-    $('log').textContent += ( $('log').textContent === '本地就绪，等待操作…' ? '' : '\n' ) + msg;
+    $('log').textContent += ($('log').textContent === '本地就绪，等待操作…' ? '' : '\n') + msg;
     $('log').scrollTop = $('log').scrollHeight;
   }
   function setStatus(msg, kind) {
@@ -41,8 +55,11 @@
       $('pane-' + t).classList.toggle('active', t === name);
     });
   }
+  function clearPreviewUrl() {
+    if (state.previewUrl) { URL.revokeObjectURL(state.previewUrl); state.previewUrl = null; }
+  }
 
-  // ---- 上传 ----
+  // ---- 上传与容器 ----
   async function handleFile(file) {
     if (!file) return;
     setStatus('解析容器…');
@@ -56,10 +73,10 @@
       state.targetEntry = null;
       state.overrides.clear();
       state.outputBlob = null;
+      clearPreviewUrl();
       $('download').disabled = true;
       $('build').disabled = true;
 
-      // 自身就是 APK
       const selfIsApk = zip.entries.some(e => e.name === 'AndroidManifest.xml') &&
         zip.entries.some(e => /^(classes\d*\.dex|res\/|resources\.arsc)/i.test(e.name));
       if (selfIsApk) {
@@ -67,10 +84,15 @@
         await selectTarget(state.apkEntries[0]);
       } else {
         state.apkEntries = zip.entries.filter(e => /\.apk$/i.test(e.name) && !OLD_SIG.test(e.name));
-        await renderContainer();
+        renderContainer();
         const base = state.apkEntries.find(e => /(^|\/)base\.apk$/i.test(e.name));
         if (state.apkEntries.length === 1) await selectTarget(state.apkEntries[0]);
         else if (base) await selectTarget(base);
+        else {
+          state.tree = null;
+          $('tree-count').textContent = '未发现 APK';
+          $('file-tree').innerHTML = '<div class="tree-empty">容器内未发现内嵌 .apk 文件。<br>请上传 APK / XAPK / APKS / APKM。</div>';
+        }
       }
       setStatus('就绪', 'ok');
       $('start').disabled = false;
@@ -81,33 +103,116 @@
     }
   }
 
-  async function renderContainer() {
+  function renderContainer() {
     const view = $('container-view');
-    $('tree-title').textContent = '容器内容';
-    $('tree-count').textContent = state.containerZip.entries.length + ' 项';
-    let html = '';
-    if (!state.apkEntries.length) {
-      html += '<div class="card-item"><div class="name">未发现内嵌 .apk</div><div class="meta">请确认文件是 APK / XAPK / APKS / APKM 容器。</div></div>';
-    } else {
-      html += '<div class="section-label">可处理的 APK (' + state.apkEntries.length + ')</div>';
-      for (const e of state.apkEntries) {
-        const sel = state.targetEntry && state.targetEntry.name === e.name ? ' selected' : '';
-        html += `<div class="card-item${sel}"><div class="name">${esc(e.name)}</div>
-          <div class="meta">${fmtSize(e.uncompSize)}</div>
-          <button class="ghost sm pick" data-name="${esc(e.name)}" type="button">${sel ? '当前目标' : '选为目标'}</button></div>`;
+    if (state.apkEntries.length <= 1) { view.hidden = true; return; }
+    view.hidden = false;
+    const cur = state.targetEntry ? state.targetEntry.name : '';
+    view.innerHTML = `<label for="apk-select">容器内 APK（${state.apkEntries.length} 个，切换目标）</label>
+      <select id="apk-select">${state.apkEntries.map(e =>
+        `<option value="${esc(e.name)}"${e.name === cur ? ' selected' : ''}>${esc(e.name)} · ${fmtSize(e.uncompSize)}</option>`
+      ).join('')}</select>
+      <div class="container-hint">选择后左侧显示该 APK 的目录树</div>`;
+    $('apk-select').onchange = ev => {
+      const e = state.apkEntries.find(x => x.name === ev.target.value);
+      if (e) selectTarget(e);
+    };
+  }
+
+  // ---- 层级文件树 ----
+  function buildTree(entries) {
+    const root = { name: '', path: '', dir: true, children: new Map(), entry: null, fileCount: 0 };
+    for (const e of entries) {
+      const parts = e.name.split('/').filter(Boolean);
+      if (!parts.length) continue;
+      let node = root;
+      for (let i = 0; i < parts.length; i++) {
+        const isFile = i === parts.length - 1;
+        const key = parts[i];
+        let child = node.children.get(key);
+        if (!child) {
+          child = { name: key, path: parts.slice(0, i + 1).join('/'), dir: !isFile, children: new Map(), entry: isFile ? e : null, fileCount: 0 };
+          node.children.set(key, child);
+        }
+        if (isFile) child.entry = e;
+        else child.dir = true;
+        node = child;
       }
     }
-    view.innerHTML = html;
-    view.querySelectorAll('.pick').forEach(b => {
-      b.onclick = () => {
-        const e = state.apkEntries.find(x => x.name === b.dataset.name);
-        if (e) selectTarget(e);
-      };
-    });
+    (function count(node) {
+      if (!node.dir) { node.fileCount = 1; return 1; }
+      let n = 0;
+      for (const c of node.children.values()) n += count(c);
+      node.fileCount = n;
+      return n;
+    })(root);
+    return root;
+  }
+
+  function collectDirs(node, out) {
+    for (const c of node.children.values()) {
+      if (c.dir) { out.push(c.path); collectDirs(c, out); }
+    }
+    return out;
+  }
+
+  function iconKind(name) {
+    if (name === 'AndroidManifest.xml') return 'axml';
+    if (IMG_EXT.test(name)) return 'image';
+    if (TEXT_EXT.test(name) || /(^|\/)assets\/[^.]*$/i.test(name)) return 'text';
+    return 'binary';
+  }
+
+  function hasMatch(node, q) {
+    if (!q) return true;
+    if (node.path.toLowerCase().includes(q)) return true;
+    if (!node.dir) return false;
+    for (const c of node.children.values()) if (hasMatch(c, q)) return true;
+    return false;
+  }
+
+  function renderTree() {
+    if (!state.targetZip) return;
+    const q = ($('filter').value || '').trim().toLowerCase();
+    const root = state.tree;
+    const parts = [`<div class="tree-root">${esc(state.targetEntry.name)} <span class="muted">(${root.fileCount} 个文件)</span></div>`];
+    const renderNode = (node, depth, forceOpen) => {
+      if (!hasMatch(node, q)) return;
+      const sorted = Array.from(node.children.values()).sort((a, b) =>
+        (a.dir === b.dir) ? a.name.localeCompare(b.name) : (a.dir ? -1 : 1));
+      for (const c of sorted) {
+        const open = q ? true : forceOpen || state.expanded.has(c.path);
+        const oldsig = OLD_SIG.test(c.path) ? ' oldsig' : '';
+        const act = state.selected === c.path ? ' active' : '';
+        if (c.dir) {
+          const meta = c.fileCount + ' 项';
+          parts.push(`<div class="tree-node"><div class="tree-row dir${act}${oldsig}" data-path="${esc(c.path)}" data-dir="1" style="padding-left:${6 + depth * 2}px">
+            <span class="twisty">${open ? '▾' : '▸'}</span>
+            <span class="ico folder">${ICONS.folder}</span>
+            <span class="nm">${esc(c.name)}</span><span class="sz">${meta}</span>
+          </div>${open ? '<div class="tree-children">' : ''}`);
+          if (open) { renderNode(c, depth + 1, false); parts.push('</div>'); }
+          parts.push('</div>');
+        } else {
+          const k = iconKind(c.name);
+          parts.push(`<div class="tree-row file${act}${oldsig}" data-path="${esc(c.path)}" data-dir="0" style="padding-left:${6 + depth * 2}px">
+            <span class="twisty"></span>
+            <span class="ico ${k}">${ICONS[k]}</span>
+            <span class="nm">${esc(c.name)}</span><span class="sz">${fmtSize(c.entry.uncompSize)}</span>
+          </div>`);
+        }
+      }
+    };
+    renderNode(root, 0, false);
+    if (parts.length === 1) parts.push('<div class="tree-empty">没有匹配的文件</div>');
+    $('file-tree').innerHTML = parts.join('');
+    const visible = $('file-tree').querySelectorAll('.tree-row').length;
+    $('tree-count').textContent = root.fileCount + ' 文件 · ' + collectDirs(root, []).length + ' 目录';
   }
 
   async function selectTarget(entry) {
     try {
+      clearPreviewUrl();
       const bytes = entry.data ? entry.data : await Z.entryData(entry);
       const zip = Z.parse(bytes);
       const man = zip.entries.find(e => e.name === 'AndroidManifest.xml');
@@ -116,18 +221,21 @@
       state.targetEntry = entry;
       state.targetBytes = bytes;
       state.targetZip = zip;
+      state.tree = buildTree(zip.entries);
       state.manifestInfo = info;
       state.overrides.clear();
       state.selected = null;
       state.outputBlob = null;
+      state.expanded = new Set(['res']); // 顶层目录与 res 子目录默认展开
       $('download').disabled = true;
       $('build').disabled = false;
-      await renderContainer();
+      $('job-badge').textContent = '';
+      renderContainer();
       renderTarget();
-      renderFileList();
+      renderTree();
       $('welcome').hidden = false;
       $('editor-wrap').hidden = true;
-      $('edit-path').textContent = '编辑器';
+      $('edit-path').textContent = '预览 / 编辑';
       $('save-edit').disabled = true;
       $('dirty-badge').hidden = true;
       log('已选目标 ' + entry.name + ' · 包名 ' + (info.packageName || '未知'));
@@ -151,73 +259,191 @@
     $('hdr-meta').textContent = fmtSize(state.targetBytes.length) + ' · ' + (i.packageName || '');
   }
 
-  function renderFileList() {
-    if (!state.targetZip) return;
-    $('container-view').hidden = true;
-    $('list-view').hidden = false;
-    $('tree-title').textContent = 'APK 文件树';
-    const q = ($('filter').value || '').trim().toLowerCase();
-    const entries = state.targetZip.entries.filter(e => !OLD_SIG.test(e.name) && (!q || e.name.toLowerCase().includes(q)));
-    $('tree-count').textContent = entries.length + ' 项';
-    $('file-list').innerHTML = entries.map(e => {
-      const act = state.selected === e.name ? ' active' : '';
-      return `<div class="file-row${act}" data-name="${esc(e.name)}"><span>${esc(e.name)}</span><span class="sz">${fmtSize(e.uncompSize)}</span></div>`;
-    }).join('') || '<div class="muted small" style="padding:10px">没有匹配的文件</div>';
-    $('file-list').querySelectorAll('.file-row').forEach(row => {
-      row.onclick = () => openEntry(row.dataset.name);
-    });
+  // ---- 内容识别与预览 ----
+  function detectImage(raw) {
+    const has = (...sig) => sig.length <= raw.length && sig.every((b, i) => raw[i] === b);
+    if (has(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return { mime: 'image/png', label: 'PNG' };
+    if (has(0xff, 0xd8, 0xff)) return { mime: 'image/jpeg', label: 'JPEG' };
+    if (has(0x47, 0x49, 0x46, 0x38, 0x37, 0x61) || has(0x47, 0x49, 0x46, 0x38, 0x39, 0x61)) return { mime: 'image/gif', label: 'GIF' };
+    if (has(0x52, 0x49, 0x46, 0x46) && raw.length >= 12 &&
+        String.fromCharCode(...raw.slice(8, 12)) === 'WEBP') return { mime: 'image/webp', label: 'WebP' };
+    if (has(0x42, 0x4d)) return { mime: 'image/bmp', label: 'BMP' };
+    return null;
+  }
+  function extOf(name) { const m = /\.([^./]+)$/.exec(name); return m ? m[1].toLowerCase() : ''; }
+  function expectedImageFromExt(name) {
+    const e = extOf(name);
+    if (e === 'png') return 'PNG';
+    if (e === 'jpg' || e === 'jpeg') return 'JPEG';
+    if (e === 'gif') return 'GIF';
+    if (e === 'webp') return 'WebP';
+    if (e === 'bmp') return 'BMP';
+    return null;
+  }
+  function analyzeText(raw) {
+    if (!raw.length) return { ok: true, text: '' };
+    const sample = raw.length > 65536 ? raw.subarray(0, 65536) : raw;
+    let nul = 0, ctrl = 0;
+    for (const b of sample) {
+      if (b === 0) nul++;
+      else if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) ctrl++;
+    }
+    if (nul > 0 || ctrl / sample.length > 0.02) return { ok: false };
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+      let bad = 0;
+      for (let i = 0; i < Math.min(text.length, 20000); i++) if (text.charCodeAt(i) === 0xfffd) bad++;
+      if (bad > 0) return { ok: false };
+      return { ok: true, text };
+    } catch (_) { return { ok: false }; }
+  }
+  function hexHead(raw) {
+    return Array.from(raw.slice(0, 48)).map(b => b.toString(16).padStart(2, '0')).join(' ');
+  }
+  function showBroken(ext, reason, raw, mismatch = false) {
+    $('manifest-form').hidden = true;
+    $('image-view').hidden = true;
+    $('text-edit-wrap').hidden = true;
+    $('error-view').hidden = false;
+    $('error-reason').textContent = (mismatch && ext ? '扩展名 .' + ext + ' 与文件内容不符。' : '') + reason;
+    $('error-hex').textContent = hexHead(raw);
+    $('error-hex-wrap').hidden = raw.length === 0;
+    $('save-edit').disabled = true;
+    $('dirty-badge').hidden = true;
+    $('file-kind').className = 'badge bin';
+    $('file-kind').textContent = '无法打开';
+    $('image-stage').innerHTML = '';
+    clearPreviewUrl();
+  }
+  function showText(text) {
+    $('manifest-form').hidden = true;
+    $('image-view').hidden = true;
+    $('error-view').hidden = true;
+    $('text-edit-wrap').hidden = false;
+    $('editor').value = text;
+    $('editor').oninput = markDirty;
+    $('save-edit').disabled = false;
+    markDirty(false);
+    $('file-kind').className = 'badge text';
+    $('file-kind').textContent = '文本 · 可编辑';
+  }
+  async function showImage(raw, img, objUrl) {
+    try {
+      const bm = await createImageBitmap(new Blob([raw], { type: img.mime }));
+      const w = bm.width, h = bm.height;
+      bm.close();
+      if (!w || !h) throw new Error('空图像');
+      clearPreviewUrl();
+      state.previewUrl = objUrl;
+      $('manifest-form').hidden = true;
+      $('text-edit-wrap').hidden = true;
+      $('error-view').hidden = true;
+      $('image-view').hidden = false;
+      state.zoomActual = false;
+      $('image-info').textContent = `${img.label} · ${w} × ${h} px · ${fmtSize(raw.length)}`;
+      $('image-stage').innerHTML = '';
+      const el = document.createElement('img');
+      el.src = objUrl;
+      el.alt = state.selected || '图片预览';
+      $('image-stage').appendChild(el);
+      $('save-edit').disabled = true;
+      $('dirty-badge').hidden = true;
+      $('file-kind').className = 'badge img';
+      $('file-kind').textContent = img.label + ' 图片';
+    } catch (_) {
+      URL.revokeObjectURL(objUrl);
+      showBroken(ext, '图像数据解码失败，文件可能已截断或损坏。', raw, true);
+    }
   }
 
   async function openEntry(name) {
-    const entry = state.targetZip.entries.find(e => e.name === name);
+    const entry = state.targetZip && state.targetZip.entries.find(e => e.name === name);
     if (!entry) return;
     state.selected = name;
-    renderFileList();
+    renderTree();
     $('edit-path').textContent = name;
     $('welcome').hidden = true;
     $('editor-wrap').hidden = false;
-    $('manifest-form').hidden = true;
-    $('text-edit-wrap').hidden = true;
-    $('binary-view').hidden = true;
+    $('file-size').textContent = fmtSize(entry.uncompSize);
     $('save-edit').disabled = true;
     $('dirty-badge').hidden = true;
+    $('manifest-form').hidden = true;
+    $('image-view').hidden = true;
+    $('text-edit-wrap').hidden = true;
+    $('error-view').hidden = true;
+    clearPreviewUrl();
     setTab('edit');
 
-    if (name === 'AndroidManifest.xml') {
-      const i = state.manifestInfo;
-      $('f-package').value = i.packageName || '';
-      $('f-vcode').value = i.versionCode ?? '';
-      $('f-vname').value = i.versionName ?? '';
-      $('f-minsdk').value = i.minSdk ?? '';
-      $('f-targetsdk').value = i.targetSdk ?? '';
-      $('manifest-form').hidden = false;
-      ['f-package', 'f-vcode', 'f-vname', 'f-minsdk', 'f-targetsdk'].forEach(id => {
-        $(id).oninput = markDirty;
-      });
-      $('save-edit').disabled = false;
-      markDirty(false);
+    let raw;
+    try {
+      raw = state.overrides.has(name) ? state.overrides.get(name) : await Z.entryData(entry);
+    } catch (e) {
+      showBroken(extOf(name), 'ZIP 解压失败：' + e.message, new Uint8Array(0));
       return;
     }
+    const ext = extOf(name);
+    const wantImg = expectedImageFromExt(name);
+    const img = detectImage(raw);
 
-    if (TEXT_RE.test(name) || /(^|\/)assets\/[^.]*$/i.test(name)) {
+    // 二进制 AndroidManifest.xml：走专用表单
+    if (name === 'AndroidManifest.xml' && !img) {
       try {
-        const raw = state.overrides.has(name) ? state.overrides.get(name) : await Z.entryData(entry);
-        $('editor').value = Z.dec.decode(raw);
-        $('text-edit-wrap').hidden = false;
+        const i = state.manifestInfo;
+        $('f-package').value = i.packageName || '';
+        $('f-vcode').value = i.versionCode ?? '';
+        $('f-vname').value = i.versionName ?? '';
+        $('f-minsdk').value = i.minSdk ?? '';
+        $('f-targetsdk').value = i.targetSdk ?? '';
+        $('manifest-form').hidden = false;
+        $('image-view').hidden = true;
+        $('text-edit-wrap').hidden = true;
+        $('error-view').hidden = true;
+        ['f-package', 'f-vcode', 'f-vname', 'f-minsdk', 'f-targetsdk'].forEach(id => { $(id).oninput = markDirty; });
         $('save-edit').disabled = false;
-        $('editor').oninput = markDirty;
         markDirty(false);
-      } catch (e) {
-        $('binary-view').hidden = false;
-        $('binary-view').textContent = '读取失败：' + e.message;
+        $('file-kind').className = 'badge axml';
+        $('file-kind').textContent = 'AXML 清单 · 表单';
+      } catch (_) {
+        showBroken(ext, '无法解析二进制 AndroidManifest.xml。', raw);
       }
       return;
     }
 
-    const raw = await Z.entryData(entry);
-    const head = Array.from(raw.slice(0, 48)).map(b => b.toString(16).padStart(2, '0')).join(' ');
-    $('binary-view').hidden = false;
-    $('binary-view').innerHTML = `二进制文件 · ${fmtSize(raw.length)}<br><br>前 48 字节：<br>${esc(head)}<br><br>此类文件不支持直接文本编辑。`;
+    // 图片：扩展名声明图片，或真实文件头是图片
+    if (wantImg || img) {
+      if (!img) {
+        showBroken(ext, '该文件不是有效的图片（文件头不匹配 PNG / JPG / GIF / WebP / BMP）。', raw, true);
+        return;
+      }
+      if (wantImg && wantImg !== img.label) {
+        showBroken(ext, '文件头显示为 ' + img.label + ' 格式，与扩展名不一致。', raw, true);
+        return;
+      }
+      const objUrl = URL.createObjectURL(new Blob([raw], { type: img.mime }));
+      await showImage(raw, img, objUrl);
+      return;
+    }
+
+    // 文本：扩展名声明文本，或真实内容是可读 UTF-8 文本（assets 无后缀文件）
+    const lookedText = analyzeText(raw);
+    if (TEXT_EXT.test(name) || lookedText.ok) {
+      if (!lookedText.ok) {
+        showBroken(ext, '文件包含二进制字节或非法 UTF-8 字符，不是有效文本。', raw, true);
+        return;
+      }
+      showText(lookedText.text);
+      return;
+    }
+
+    // 其他二进制：按用户要求统一提示无法打开，并给文件头用于排查
+    let kind = '二进制文件';
+    const magic = String.fromCharCode(...raw.slice(0, 4));
+    if (raw[0] === 0x64 && raw[1] === 0x65 && raw[2] === 0x78 && raw[3] === 0x0a) kind = 'DEX 字节码';
+    else if (magic === 'PK\x03\x04') kind = 'ZIP / 压缩包';
+    else if (magic === '\x02\x00\x0c\x00') kind = 'resources.arsc 资源表';
+    else if (magic === '\x7fELF') kind = 'ELF 动态库 (.so)';
+    else if (raw[0] === 0x03 && raw[1] === 0x00 && raw[2] === 0x08 && raw[3] === 0x00) kind = '二进制 AXML';
+    showBroken(ext, '这是 ' + kind + '，网页无法预览或编辑其内容。', raw);
   }
 
   function markDirty(flag = true) {
@@ -265,9 +491,10 @@
     setStatus('本地生成中…');
     try {
       const days = Math.max(1, Math.min(3650, Number($('cert-days').value) || 1));
-      const overrides = $('opt-strip').checked ? state.overrides : null;
       const result = await S.repackAndSign(state.targetBytes, {
-        overrides, days,
+        overrides: state.overrides,
+        stripOldSig: $('opt-strip').checked,
+        days,
         onProgress: msg => { setStatus(msg); log(msg); }
       });
       state.outputBlob = new Blob([result.output], { type: 'application/vnd.android.package-archive' });
@@ -304,7 +531,38 @@
     $('file').value = '';
   };
   ['tree', 'edit', 'ops'].forEach(t => $('tab-' + t).onclick = () => setTab(t));
-  $('filter').oninput = renderFileList;
+  $('filter').oninput = renderTree;
+  $('expand-all').onclick = () => { if (!state.tree) return; state.expanded = new Set(collectDirs(state.tree, [])); renderTree(); };
+  $('collapse-all').onclick = () => { state.expanded.clear(); renderTree(); };
+  $('file-tree').onclick = e => {
+    const row = e.target.closest('.tree-row');
+    if (!row) return;
+    const path = row.dataset.path;
+    if (row.dataset.dir === '1') {
+      if (state.expanded.has(path)) state.expanded.delete(path);
+      else state.expanded.add(path);
+      renderTree();
+    } else openEntry(path);
+  };
+  $('image-zoom').onclick = () => {
+    state.zoomActual = !state.zoomActual;
+    const img = $('image-stage').querySelector('img');
+    if (img) img.classList.toggle('actual', state.zoomActual);
+  };
+  $('download-file').onclick = () => {
+    if (!state.selected || !state.targetZip) return;
+    const entry = state.targetZip.entries.find(e => e.name === state.selected);
+    if (!entry) return;
+    const raw = state.overrides.has(state.selected) ? state.overrides.get(state.selected) : null;
+    const done = data => {
+      const url = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url; a.download = state.selected.split('/').pop();
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    };
+    if (raw) done(raw); else Z.entryData(entry).then(done);
+  };
   $('save-edit').onclick = applyEdit;
   $('build').onclick = build;
   $('download').onclick = () => {

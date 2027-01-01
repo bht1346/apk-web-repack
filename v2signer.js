@@ -120,11 +120,11 @@
 
   async function repackAndSign(apkBytes, {
     newPackageName = '', manifestFields = null, overrides = null,
-    days = 1, onProgress = () => {}
+    days = 1, stripOldSig = true, onProgress = () => {}
   } = {}) {
     onProgress('解析 APK 结构…');
     const zip = Z.parse(apkBytes);
-    const entries = zip.entries.filter(e => !OLD_SIG_RE.test(e.name));
+    const entries = stripOldSig ? zip.entries.filter(e => !OLD_SIG_RE.test(e.name)) : zip.entries.slice();
     const removedSignatures = zip.entries.length - entries.length;
     const manifestEntry = entries.find(e => e.name === 'AndroidManifest.xml');
     if (!manifestEntry) throw new Error('APK 中找不到 AndroidManifest.xml');

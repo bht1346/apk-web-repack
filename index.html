@@ -14,7 +14,7 @@
         <span class="logo">AP</span>
         <div>
           <h1>APK 本地工作台</h1>
-          <p class="sub">解包 · 编辑清单与资源 · 随机一日签名</p>
+          <p class="sub">解包 · 浏览文件树 · 预览 / 编辑 · 随机一日签名</p>
         </div>
       </div>
       <div id="drop" class="drop" role="button" tabindex="0">
@@ -43,7 +43,7 @@
       </div>
       <nav class="tabs">
         <button id="tab-tree" class="tab active" type="button">文件</button>
-        <button id="tab-edit" class="tab" type="button">编辑</button>
+        <button id="tab-edit" class="tab" type="button">预览 / 编辑</button>
         <button id="tab-ops" class="tab" type="button">出包</button>
       </nav>
       <div class="topbar-right">
@@ -52,23 +52,29 @@
     </header>
 
     <div class="workspace">
-      <!-- 左栏：容器 / 文件树 -->
+      <!-- 左栏：容器选择 + 层级文件树 -->
       <aside class="pane tree-pane" id="pane-tree">
         <div class="pane-head">
-          <span id="tree-title">容器内容</span>
+          <span id="tree-title">APK 文件树</span>
           <span id="tree-count" class="muted small"></span>
         </div>
-        <div id="container-view" class="pane-body"></div>
-        <div id="list-view" class="pane-body" hidden>
-          <input id="filter" class="filter" type="search" placeholder="筛选路径…" autocomplete="off">
-          <div id="file-list" class="file-list"></div>
+        <div id="container-view" class="container-bar" hidden></div>
+        <div id="list-view" class="pane-body tree-body">
+          <div class="tree-toolbar">
+            <input id="filter" class="filter" type="search" placeholder="筛选路径…" autocomplete="off">
+            <div class="tree-btns">
+              <button id="expand-all" class="ghost xs" type="button">全展开</button>
+              <button id="collapse-all" class="ghost xs" type="button">全收起</button>
+            </div>
+          </div>
+          <div id="file-tree" class="file-tree"></div>
         </div>
       </aside>
 
-      <!-- 中栏：编辑器 -->
+      <!-- 中栏：预览 / 编辑器 -->
       <main class="pane editor-pane" id="pane-edit">
         <div class="pane-head">
-          <span id="edit-path">编辑器</span>
+          <span id="edit-path" class="path-title">预览 / 编辑</span>
           <span class="pane-head-actions">
             <span id="dirty-badge" class="badge warn" hidden>未保存</span>
             <button id="save-edit" class="ghost sm" type="button" disabled>应用修改</button>
@@ -77,13 +83,19 @@
         <div id="welcome" class="welcome">
           <h2>本地工作区</h2>
           <ol>
-            <li>选择目标 APK（XAPK / APKS 会先解出 <code>base.apk</code> 与 split）</li>
-            <li>在左侧文件树里点 <code>AndroidManifest.xml</code> 改包名、版本、SDK</li>
-            <li>也可以编辑 <code>res/values/*.xml</code>、<code>assets/</code> 等明文文件</li>
+            <li>左侧是 APK 内部的真实目录树，点文件夹展开、点文件预览</li>
+            <li>图片（PNG / JPG / GIF / WebP / BMP）按文件内容校验后预览，损坏文件会明确提示</li>
+            <li>点 <code>AndroidManifest.xml</code> 可表单改包名、版本、SDK；明文 XML / TXT 可直接编辑</li>
             <li>在「出包」里点本地重签，生成随机一日证书并下载 APK</li>
           </ol>
         </div>
         <div id="editor-wrap" hidden>
+          <div class="file-bar">
+            <span id="file-kind" class="badge"></span>
+            <span id="file-size" class="muted small"></span>
+            <span class="file-bar-spacer"></span>
+            <button id="download-file" class="ghost sm" type="button">保存此文件</button>
+          </div>
           <div id="manifest-form" class="form" hidden>
             <label>包名 <input id="f-package" type="text" spellcheck="false" autocomplete="off"></label>
             <div class="form-row">
@@ -96,10 +108,25 @@
             </div>
             <p class="tip">修改通过重建 AXML 字符串池与属性写回，不受新旧包名长度限制。</p>
           </div>
+          <div id="image-view" class="image-view" hidden>
+            <div class="image-meta">
+              <span id="image-info" class="muted small"></span>
+              <button id="image-zoom" class="ghost xs" type="button">适应 / 1:1</button>
+            </div>
+            <div id="image-stage" class="image-stage"></div>
+          </div>
           <div id="text-edit-wrap" hidden>
             <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
           </div>
-          <div id="binary-view" class="binary-view" hidden></div>
+          <div id="error-view" class="error-view" hidden>
+            <div class="error-mark">!</div>
+            <h3>该文件已损坏，无法打开</h3>
+            <p id="error-reason" class="error-reason"></p>
+            <div id="error-hex-wrap" class="error-hex-wrap" hidden>
+              <div class="section-label">文件头（前 48 字节）</div>
+              <pre id="error-hex" class="error-hex"></pre>
+            </div>
+          </div>
         </div>
       </main>
 

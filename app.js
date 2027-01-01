@@ -300,20 +300,42 @@
   function hexHead(raw) {
     return Array.from(raw.slice(0, 48)).map(b => b.toString(16).padStart(2, '0')).join(' ');
   }
-  function showBroken(ext, reason, raw, mismatch = false) {
+  function showNotice({ broken = true, title, reason, raw = new Uint8Array(0) }) {
+    const view = $('error-view');
     $('manifest-form').hidden = true;
     $('image-view').hidden = true;
     $('text-edit-wrap').hidden = true;
-    $('error-view').hidden = false;
-    $('error-reason').textContent = (mismatch && ext ? '扩展名 .' + ext + ' 与文件内容不符。' : '') + reason;
+    view.hidden = false;
+    view.classList.toggle('unsupported', !broken);
+    view.querySelector('.error-mark').textContent = broken ? '!' : 'i';
+    view.querySelector('h3').textContent = title;
+    $('error-reason').textContent = reason;
     $('error-hex').textContent = hexHead(raw);
     $('error-hex-wrap').hidden = raw.length === 0;
     $('save-edit').disabled = true;
     $('dirty-badge').hidden = true;
-    $('file-kind').className = 'badge bin';
-    $('file-kind').textContent = '无法打开';
+    $('file-kind').className = 'badge ' + (broken ? 'bin' : 'info');
+    $('file-kind').textContent = broken ? '已损坏' : '不支持预览';
     $('image-stage').innerHTML = '';
     clearPreviewUrl();
+  }
+  function showBroken(ext, reason, raw, mismatch = false) {
+    showNotice({
+      broken: true,
+      title: '该文件已损坏，无法打开',
+      reason: (mismatch && ext ? '扩展名 .' + ext + ' 与文件内容不符。' : '') + reason,
+      raw
+    });
+  }
+  function showUnsupported(kind, raw) {
+    showNotice({
+      broken: false,
+      title: '无法预览此文件',
+      reason: kind
+        ? '文件本身正常，识别为 ' + kind + '；网页暂不支持解析或预览该格式，可点右上角「保存此文件」导出原始字节。'
+        : '这是未识别的二进制文件，文件本身未必损坏；网页不支持预览，可点右上角「保存此文件」导出原始字节。',
+      raw
+    });
   }
   function showText(text) {
     $('manifest-form').hidden = true;
@@ -327,7 +349,7 @@
     $('file-kind').className = 'badge text';
     $('file-kind').textContent = '文本 · 可编辑';
   }
-  async function showImage(raw, img, objUrl) {
+  async function showImage(raw, img, objUrl, note = '') {
     try {
       const bm = await createImageBitmap(new Blob([raw], { type: img.mime }));
       const w = bm.width, h = bm.height;
@@ -340,7 +362,7 @@
       $('error-view').hidden = true;
       $('image-view').hidden = false;
       state.zoomActual = false;
-      $('image-info').textContent = `${img.label} · ${w} × ${h} px · ${fmtSize(raw.length)}`;
+      $('image-info').textContent = `${img.label} · ${w} × ${h} px · ${fmtSize(raw.length)}` + (note ? ' · ' + note : '');
       $('image-stage').innerHTML = '';
       const el = document.createElement('img');
       el.src = objUrl;
@@ -352,7 +374,7 @@
       $('file-kind').textContent = img.label + ' 图片';
     } catch (_) {
       URL.revokeObjectURL(objUrl);
-      showBroken(ext, '图像数据解码失败，文件可能已截断或损坏。', raw, true);
+      showNotice({ broken: true, title: '该文件已损坏，无法打开', reason: '图像数据解码失败，文件可能已截断或损坏。', raw });
     }
   }
 
@@ -412,15 +434,12 @@
     // 图片：扩展名声明图片，或真实文件头是图片
     if (wantImg || img) {
       if (!img) {
-        showBroken(ext, '该文件不是有效的图片（文件头不匹配 PNG / JPG / GIF / WebP / BMP）。', raw, true);
+        showBroken(ext, '扩展名声明为图片，但文件头不匹配 PNG / JPG / GIF / WebP / BMP，图像内容无效。', raw, true);
         return;
       }
-      if (wantImg && wantImg !== img.label) {
-        showBroken(ext, '文件头显示为 ' + img.label + ' 格式，与扩展名不一致。', raw, true);
-        return;
-      }
+      const note = (wantImg && wantImg !== img.label) ? '扩展名 .' + ext + '，实际为 ' + img.label : '';
       const objUrl = URL.createObjectURL(new Blob([raw], { type: img.mime }));
-      await showImage(raw, img, objUrl);
+      await showImage(raw, img, objUrl, note);
       return;
     }
 
@@ -435,15 +454,15 @@
       return;
     }
 
-    // 其他二进制：按用户要求统一提示无法打开，并给文件头用于排查
-    let kind = '二进制文件';
+    // 正常二进制：文件没损坏，只是网页不支持解析/预览
+    let kind = null;
     const magic = String.fromCharCode(...raw.slice(0, 4));
     if (raw[0] === 0x64 && raw[1] === 0x65 && raw[2] === 0x78 && raw[3] === 0x0a) kind = 'DEX 字节码';
     else if (magic === 'PK\x03\x04') kind = 'ZIP / 压缩包';
     else if (magic === '\x02\x00\x0c\x00') kind = 'resources.arsc 资源表';
     else if (magic === '\x7fELF') kind = 'ELF 动态库 (.so)';
     else if (raw[0] === 0x03 && raw[1] === 0x00 && raw[2] === 0x08 && raw[3] === 0x00) kind = '二进制 AXML';
-    showBroken(ext, '这是 ' + kind + '，网页无法预览或编辑其内容。', raw);
+    showUnsupported(kind, raw);
   }
 
   function markDirty(flag = true) {

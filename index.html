@@ -3,86 +3,166 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>APK 网页重打包 · 随机一日签名</title>
+  <title>APKTool Web · 在线反编译工作台</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main class="shell">
-    <header>
-      <h1>APK 网页重打包</h1>
-      <p class="sub">改包名 · 随机一日签名 · 直接打包下载</p>
-      <div class="badge">全程在手机浏览器本地完成 · 文件不上传</div>
+  <!-- 上传弹窗：打开页面首先出现 -->
+  <div id="upload-modal" class="modal">
+    <div class="modal-card">
+      <div class="brand">
+        <span class="logo">AX</span>
+        <div>
+          <h1>APKTool Web</h1>
+          <p class="sub">反编译 · 编辑 · aapt2 回编译 · 随机一日签名</p>
+        </div>
+      </div>
+
+      <div id="drop" class="drop" role="button" tabindex="0">
+        <div class="drop-icon">↑</div>
+        <div class="drop-title">点击选择或拖入安装包</div>
+        <div class="drop-hint">支持 APK / XAPK / APKS / APKM / ZIP · 容器在本地拆解</div>
+      </div>
+      <input type="file" id="file" accept=".apk,.xapk,.apks,.apkm,.zip,application/vnd.android.package-archive" hidden>
+      <div id="picked" class="picked" hidden></div>
+
+      <details id="pat-box" class="pat-box">
+        <summary>GitHub 连接（运行 apktool 前需填写）</summary>
+        <p class="tip">
+          工作台通过 <strong>GitHub Actions</strong> 调用真实 apktool 3.1.0（内置 aapt2）与 apksigner，无需后端服务器。
+          Fine-grained PAT 需给 <code>bht1346/apk-web-repack</code> 开启 <code>Contents: Read &amp; write</code>、<code>Actions: Read &amp; write</code>；
+          Classic PAT 勾选 <code>repo</code> + <code>workflow</code>。令牌仅保存在当前浏览器会话，不写入仓库。
+        </p>
+        <div class="row">
+          <input id="pat" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_... 或 github_pat_...">
+          <button id="save-pat" class="ghost" type="button">保存</button>
+        </div>
+        <div id="pat-status" class="muted small"></div>
+      </details>
+
+      <div class="modal-actions">
+        <button id="start" class="primary" type="button" disabled>进入工作台</button>
+        <a href="quick.html" class="ghost btn-link">仅快捷重签名 →</a>
+      </div>
+      <p class="tiny muted">上传后先在本地解析容器；只有点击 Decode / Build 时才通过你的 GitHub 令牌提交作业。</p>
+    </div>
+  </div>
+
+  <!-- 工作台 -->
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="logo sm">AX</span>
+        <div class="title-wrap">
+          <strong id="hdr-file">未选择文件</strong>
+          <span id="hdr-meta" class="muted small"></span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button id="tab-tree" class="tab active" type="button">文件</button>
+        <button id="tab-edit" class="tab" type="button">编辑</button>
+        <button id="tab-ops" class="tab" type="button">操作</button>
+        <button id="change-file" class="ghost sm" type="button">换文件</button>
+        <a href="quick.html" class="ghost sm btn-link">快捷签名</a>
+      </div>
     </header>
 
-    <section class="card">
-      <div id="drop" class="drop" role="button" tabindex="0">
-        <div class="drop-icon">APK</div>
-        <div class="drop-title">点击选择或拖入 APK 文件</div>
-        <div class="drop-hint">APK 本质是 ZIP，解析与签名都在本机内存进行</div>
-      </div>
-      <input type="file" id="file" accept=".apk,application/vnd.android.package-archive" hidden>
-      <div id="picked" class="picked" hidden>
-        <strong id="file-name"></strong> <span id="file-size" class="muted"></span>
-      </div>
-    </section>
+    <div class="workspace">
+      <!-- 左栏：容器结构 / 文件树 -->
+      <aside class="pane tree-pane" id="pane-tree">
+        <div class="pane-head">
+          <span id="tree-title">容器内容</span>
+          <span id="tree-count" class="muted small"></span>
+        </div>
+        <div id="container-view" class="pane-body"></div>
+        <div id="tree-view" class="pane-body" hidden></div>
+      </aside>
 
-    <section id="info" class="card" hidden>
-      <h2>清单信息</h2>
-      <dl class="kv">
-        <dt>当前包名</dt><dd id="f-package" class="mono"></dd>
-        <dt>版本</dt><dd id="f-version"></dd>
-        <dt>SDK</dt><dd id="f-sdk"></dd>
-        <dt>条目数</dt><dd id="f-entries"></dd>
-        <dt>原签名</dt><dd id="f-v2"></dd>
-      </dl>
-    </section>
+      <!-- 中栏：编辑器 -->
+      <main class="pane editor-pane" id="pane-edit">
+        <div class="pane-head">
+          <span id="edit-path">编辑器</span>
+          <span class="pane-head-actions">
+            <span id="dirty-badge" class="badge warn" hidden>未保存</span>
+            <button id="save-edit" class="ghost sm" type="button" disabled>保存修改</button>
+            <button id="download-file" class="ghost sm" type="button" disabled>下载此文件</button>
+          </span>
+        </div>
+        <div id="welcome" class="welcome">
+          <h2>APKTool 式工作区</h2>
+          <ol>
+            <li>上传 APK / XAPK / APKS，选择目标 APK</li>
+            <li>按 apktool 官方参数执行 <code>decode</code></li>
+            <li>在文件树中查看并编辑 <code>AndroidManifest.xml</code>、smali、资源</li>
+            <li>执行 <code>build</code>，由远程 aapt2 回编译并随机一日签名</li>
+            <li>下载成品 APK，清理临时作业分支</li>
+          </ol>
+          <p class="tip">XAPK / APKS / APKM 没有根目录 manifest 属正常现象，工作台会先解出 <code>base.apk</code> 或你指定的 split。</p>
+        </div>
+        <div id="editor-wrap" hidden>
+          <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+          <div id="binary-view" class="binary-view" hidden></div>
+        </div>
+      </main>
 
-    <section class="card">
-      <h2>打包选项</h2>
-      <label for="new-pkg">新包名（留空则不修改）</label>
-      <div class="row">
-        <input id="new-pkg" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="例如 com.example.app">
-        <button id="random" class="ghost" type="button">随机</button>
-        <button id="clear" class="ghost" type="button">清空</button>
-      </div>
-      <p class="tip">签名证书：RSA-2048 / SHA-256，随机序列号与主题，有效期 1 天；写入 APK Signature Scheme v2，并对未压缩条目做 4 字节对齐。</p>
-      <button id="run" class="primary" type="button" disabled>重打包并生成签名</button>
-      <div id="status" class="status"></div>
-    </section>
+      <!-- 右栏：参数与日志 -->
+      <aside class="pane ops-pane" id="pane-ops">
+        <div class="pane-head"><span>操作与日志</span><span id="job-badge" class="muted small"></span></div>
+        <div class="pane-body ops-body">
+          <section class="op-card">
+            <h3>① Decode 反编译 <small>apktool d</small></h3>
+            <div id="target-summary" class="target-summary"></div>
+            <div class="flags">
+              <label><input type="checkbox" id="d-force" checked> <code>-f</code> 强制覆盖</label>
+              <label><input type="checkbox" id="d-nores"> <code>-r</code> 不反编译资源</label>
+              <label><input type="checkbox" id="d-nosrc"> <code>-s</code> 不反编译 dex</label>
+              <label><input type="checkbox" id="d-onlymanifest"> <code>--only-manifest</code> 仅清单</label>
+              <label><input type="checkbox" id="d-allsrc"> <code>-a</code> 反编译全部 dex</label>
+              <label><input type="checkbox" id="d-nodebug"> <code>--no-debug-info</code></label>
+              <label><input type="checkbox" id="d-keepbroken"> <code>--keep-broken-res</code></label>
+              <label><input type="checkbox" id="d-ignoreraw"> <code>--ignore-raw-values</code></label>
+              <label><input type="checkbox" id="d-noassets"> <code>--no-assets</code></label>
+              <label><input type="checkbox" id="d-match"> <code>--match-original</code></label>
+              <label class="inline">资源解析 <select id="d-resmode">
+                <option value="default">default</option><option value="greedy">greedy</option><option value="lazy">lazy</option>
+              </select></label>
+              <label class="inline">线程 <input id="d-jobs" type="number" min="1" max="8" value="4"></label>
+            </div>
+            <button id="run-decode" class="primary" type="button">Decode 反编译</button>
+          </section>
 
-    <section id="result" class="card" hidden>
-      <h2>输出完成</h2>
-      <dl class="kv">
-        <dt>包名</dt><dd id="r-package" class="mono"></dd>
-        <dt>大小</dt><dd id="r-size"></dd>
-        <dt>证书主题</dt><dd id="r-cn" class="mono"></dd>
-        <dt>序列号</dt><dd id="r-serial" class="mono"></dd>
-        <dt>有效期</dt><dd id="r-valid"></dd>
-        <dt>SHA-256 指纹</dt><dd id="r-sha" class="mono wrap"></dd>
-      </dl>
-      <p id="r-note" class="tip"></p>
-      <button id="download" class="primary" type="button">下载重签名 APK</button>
-    </section>
+          <section class="op-card">
+            <h3>② Build 回编译 + 签名 <small>apktool b + apksigner</small></h3>
+            <div class="flags">
+              <label><input type="checkbox" id="b-force" checked> <code>-f</code> 强制覆盖</label>
+              <label><input type="checkbox" id="b-debuggable"> <code>--debuggable</code> 可调试</label>
+              <label><input type="checkbox" id="b-nocrunch"> <code>--no-crunch</code></label>
+              <label><input type="checkbox" id="b-netsec"> <code>--net-sec-conf</code></label>
+              <label><input type="checkbox" id="b-copyorig"> <code>--copy-original</code></label>
+              <label class="inline">线程 <input id="b-jobs" type="number" min="1" max="8" value="4"></label>
+              <label class="inline">证书有效期(天) <input id="b-days" type="number" min="1" max="3650" value="1"></label>
+            </div>
+            <div class="row">
+              <button id="run-build" class="primary" type="button" disabled>Build 并签名</button>
+              <button id="download-apk" class="ghost" type="button" disabled>下载 APK</button>
+            </div>
+            <button id="cleanup" class="ghost sm" type="button" hidden>清理作业分支</button>
+          </section>
 
-    <section class="card notice">
-      <h2>使用说明与限制</h2>
-      <ul>
-        <li>仅用于<strong>自有应用调试、逆向学习与安全研究</strong>；请勿篡改或重新分发他人应用，也不要用于绕过授权、付费或安全机制。</li>
-        <li>改包名只重写 <code>AndroidManifest.xml</code> 字符串池中的 <code>package</code> 属性，<strong>不改 dex 内的类包名与 resources.arsc</strong>；部分应用可能出现运行异常。</li>
-        <li>输出为 <strong>v2 签名</strong>（Android 7.0+ / 鸿蒙兼容），移除了旧 v1 签名文件；Android 6.0 及以下无法识别。</li>
-        <li>Android 安装校验<strong>不因证书过期而拒绝安装</strong>，「1 天有效期」这里是随机身份标识与过期时间标记，不是强制失效开关。</li>
-        <li>应用若启用签名校验（签名比对 / Play 完整性 / 加固壳），重签名后会失效。</li>
-        <li>本页为纯静态文件，可直接部署到 GitHub Pages；处理大 APK 时请保持页面在前台。</li>
-      </ul>
-    </section>
-
-    <footer>本地离线处理 · 无后端 · 无上传</footer>
-  </main>
+          <section class="op-card">
+            <h3>③ 状态与日志</h3>
+            <div id="status" class="status"></div>
+            <pre id="log" class="log">等待作业...</pre>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </div>
 
   <script src="zip.js"></script>
   <script src="axml.js"></script>
   <script src="crypto.js"></script>
   <script src="v2signer.js"></script>
-  <script src="app.js"></script>
+  <script src="workbench.js"></script>
 </body>
 </html>
